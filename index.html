@@ -277,16 +277,22 @@
 
   // ---------- Spracherkennung ----------
   let rec = null, running = false, mode = 'idle', awaitTimer = null, busy = false;
+  let buf = '', lastInterim = '', flushTimer = null;
+  const SILENCE_MS = 2600;     // so lange Pause gilt als "fertig geredet"
+  const FOLLOWUP_MS = 25000;   // so lange kann man nach einer Antwort ohne "Hey Jarvis" weiterreden
+  const convo = [];            // Gesprächsverlauf (letzte Runden) für Rückfragen
   if (!SR) { setStatus('Dieser Browser unterstützt keine Spracherkennung. Nutze Chrome (Android) oder Safari (iOS).'); $('toggle').disabled = true; }
 
   function startRec() {
     if (!running || busy) return;
     rec = new SR();
-    rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 5;
+    rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 5;
     rec.onresult = ev => {
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        if (!ev.results[i].isFinal) continue;
-        handleUtterance(ev.results[i][0].transcript.trim(), Array.from(ev.results[i]).map(a => a.transcript));
+        const r = ev.results[i];
+        const text = r[0].transcript.trim();
+        if (!r.isFinal) { if (mode === 'awaiting' && text) { lastInterim = text; bumpFlush(); } continue; }
+        handleUtterance(text, Array.from(r).map(a => a.transcript));
       }
     };
     rec.onerror = e => {
@@ -305,23 +311,48 @@
     return new RegExp(`\\b(?:hey|hei|hej|hallo|hi|ok|okay)?\\s*${w}\\b[,.!?]?\\s*`, 'i');
   }
 
+  // Sprache sammeln: erst nach einer Redepause (SILENCE_MS) wird die ganze Äußerung abgeschickt
+  function addToBuf(text) {
+    text = text.trim();
+    if (!text) return;
+    if (buf && text.toLowerCase().startsWith(buf.toLowerCase())) buf = text;       // Android liefert manchmal kumulativ
+    else if (!buf.toLowerCase().includes(text.toLowerCase())) buf = (buf + ' ' + text).trim();
+    lastInterim = '';
+  }
+  function bumpFlush() {
+    clearTimeout(awaitTimer); clearTimeout(flushTimer);
+    setState('awaiting', 'Ich höre zu …');
+    flushTimer = setTimeout(flushBuf, SILENCE_MS);
+  }
+  function flushBuf() {
+    clearTimeout(flushTimer);
+    const q = (buf || lastInterim).trim();
+    buf = ''; lastInterim = '';
+    if (!q) return;
+    mode = 'idle';
+    ask(q);
+  }
+
   function handleUtterance(text, alts) {
     if (!text) return;
-    if (mode === 'awaiting') { clearTimeout(awaitTimer); mode = 'idle'; return ask(text); }
+    if (mode === 'awaiting') { addToBuf(text); bumpFlush(); return; }
     const re = wakeRegex();
     const hit = [text, ...alts].find(t => re.test(t));
     if (!hit) return;
     const rest = hit.replace(re, '').trim();
     beep(988, 110);
-    if (rest.length > 2) return ask(rest);
+    if (rest.length > 2) { mode = 'awaiting'; buf = ''; addToBuf(rest); bumpFlush(); return; }
     mode = 'awaiting';
     setState('awaiting', 'Ich höre … stell deine Frage.');
     acknowledge();
   }
 
-  function startAwaitTimer() {
-    clearTimeout(awaitTimer);
-    awaitTimer = setTimeout(() => { mode = 'idle'; setState('listening', `Warte auf „Hey ${cap(cfg.wake)}“ …`); }, 9000);
+  function startAwaitTimer(ms = 12000) {
+    clearTimeout(awaitTimer); clearTimeout(flushTimer); buf = ''; lastInterim = '';
+    awaitTimer = setTimeout(() => {
+      if (buf || lastInterim) return;
+      mode = 'idle'; setState('listening', `Warte auf „Hey ${cap(cfg.wake)}“ …`);
+    }, ms);
   }
 
   async function acknowledge() {
@@ -386,7 +417,15 @@
     for (const m of order) {
       tried.push(m);
       try {
-        const r = await postJson(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { 'x-goog-api-key': key }, body);
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
+        const fastBody = { ...body, generationConfig: { ...(body.generationConfig || {}), thinkingConfig: { thinkingBudget: 0 } } };
+        let r;
+        try { r = await postJson(url, { 'x-goog-api-key': key }, fastBody, 45000); }
+        catch (e1) {
+          // Modell kennt "Nachdenken aus" nicht -> normal erneut versuchen
+          if (/HTTP 400/.test(e1.message) && !/API key not valid|API_KEY_INVALID/i.test(e1.message)) r = await postJson(url, { 'x-goog-api-key': key }, body, 45000);
+          else throw e1;
+        }
         try { localStorage.setItem('j_gmodel', m); } catch {}
         return r;
       } catch (e) {
@@ -397,6 +436,24 @@
       }
     }
     throw new Error(`Kein Gemini-Modell hat geantwortet (versucht: ${tried.join(', ')}). Letzter Fehler: ${String(lastErr && lastErr.message).slice(0, 300)}`);
+  }
+
+  // Schnelle Textantwort: Groq zuerst (meist unter 1-2 s), sonst Gemini ohne "Nachdenken"
+  async function fastText(prompt) {
+    if (cfg.keys.groq) {
+      try {
+        const r = await postJson('https://api.groq.com/openai/v1/chat/completions', { Authorization: `Bearer ${cfg.keys.groq}` },
+          { model: MODELS.groq, temperature: 0.2, max_tokens: 500, messages: [{ role: 'user', content: prompt }] }, 20000);
+        const t = (r.choices?.[0]?.message?.content || '').trim();
+        if (t) return { text: t, used: 'Groq' };
+      } catch {}
+    }
+    if (cfg.keys.gemini) {
+      const g = await geminiGenerate(cfg.keys.gemini, { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.2, maxOutputTokens: 600 } });
+      const t = ((g.candidates?.[0]?.content?.parts) || []).map(x => x.text || '').join('').trim();
+      if (t) return { text: t, used: 'Gemini' };
+    }
+    return null;
   }
 
   async function callLLM(p, prompt) {
@@ -428,7 +485,7 @@
   const STUDY_WORDS = /\b(studie|studien|studies|study|paper|papers|publikation\w*|pubmed|wissenschaftlich\w*|peer.?review\w*)\b/i;
 
   async function runFactcheck(question) {
-    if (!STUDY_WORDS.test(question)) return runWebAnswer(question);
+    if (!STUDY_WORDS.test(question)) return needsWeb(question) ? runWebAnswer(question) : runChat(question);
     const active = Object.keys(cfg.keys).filter(k => k in MODELS && cfg.keys[k]);
     const name = cfg.name;
     const base = { question, name, timestamp: new Date().toISOString() };
@@ -590,6 +647,33 @@ ${JSON.stringify(answers)}`;
     } catch { return null; }
   }
 
+  // ---------- Gespräch (ohne Websuche) ----------
+  const WEB_WORDS = /\b(wetter|temperatur|aktuell\w*|heute|morgen|gestern|nachrichten|news|preis\w*|kostet|kosten|wer ist|wer war|wann|wo ist|wie viel\w*|wieviel\w*|ergebnis\w*|spielstand|kurs|öffnungszeit\w*|neueste\w*|derzeit|momentan|such\w*|google\w*|recherchier\w*|finde|wie spät|uhrzeit|datum|läuft)\b/i;
+  function needsWeb(q) {
+    const words = q.trim().split(/\s+/).length;
+    if (WEB_WORDS.test(q) && words <= 30) return true;
+    if (words <= 7 && /\?$|^(wer|was|wie|wo|wann|warum|wieso|welche\w*|wieviel\w*)\b/i.test(q.trim())) return !convo.length;
+    return false;
+  }
+  function convoText() {
+    return convo.map(m => (m.role === 'user' ? cfg.name : 'Jarvis') + ': ' + m.text).join('\n');
+  }
+  async function runChat(question) {
+    const base = { question, name: cfg.name, timestamp: new Date().toISOString(), mode: 'web' };
+    const empty = { confirmed: [], unsure: [], conflicts: [], notFound: [], sources: [], models: [], failed: [] };
+    if (!cfg.keys.groq && !cfg.keys.gemini) { $('settings').open = true; return { error: 'Für Gespräche brauche ich einen Groq- oder Gemini-Key (Einstellungen).' }; }
+    const today = new Date().toLocaleDateString('de-DE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+    const prompt =
+`Du bist Jarvis, der persönliche Sprachassistent von ${cfg.name}. Heute ist ${today}.
+Sprich wie in einem lockeren, freundlichen Gespräch: duze ${cfg.name}, reagiere zuerst kurz auf das Gesagte (zum Beispiel "Okay, verstehe." oder "Alles klar, hör mal:"), gib dann deine Antwort oder Einschätzung. Hat ${cfg.name} etwas Längeres erzählt, fasse es in einem Halbsatz zusammen, damit er merkt, dass du zugehört hast. Antworte auf Deutsch in 2 bis 5 kurzen Sätzen, gut vorlesbar, ohne Markdown, Sonderzeichen oder Aufzählungen. Erfinde keine Fakten; wenn du etwas nicht sicher weißt, sag das ehrlich. Eine Rückfrage am Ende ist erlaubt, wenn sie sinnvoll ist.
+${convo.length ? '\nBISHERIGES GESPRÄCH:\n' + convoText() + '\n' : ''}
+${cfg.name.toUpperCase()} SAGT JETZT: ${question}`;
+    const g = await fastText(prompt);
+    if (!g) return { ...base, ...empty, speech: `Hey ${cfg.name}, dazu habe ich gerade keine Antwort bekommen.`, summary: 'Keine Antwort erhalten.' };
+    const clean = g.text.replace(/\*\*/g, '').trim();
+    return { ...base, ...empty, speech: clean, summary: clean, details: '', models: [g.used + ' (Gespräch)'] };
+  }
+
   // ---------- Normale Fragen: Gemini mit Google-Suche ----------
   async function runWebAnswer(question) {
     const base = { question, name: cfg.name, timestamp: new Date().toISOString(), mode: 'web' };
@@ -602,30 +686,30 @@ ${JSON.stringify(answers)}`;
       try {
         const t = await postJson('https://api.tavily.com/search',
           { Authorization: 'Bearer ' + cfg.keys.tavily },
-          { query: question, search_depth: 'basic', max_results: 5, include_answer: true }, 30000);
+          { query: question, search_depth: 'basic', max_results: 5, include_answer: true }, 12000);
         const results = (t.results || []).slice(0, 5);
         if (results.length) {
           const tsources = results.map((x, i) => ({ n: i + 1, title: x.title || x.url, url: x.url, journal: '', year: '' }));
           let tsummary = '', tdetails = '', used = 'Tavily-Websuche';
-          if (cfg.keys.gemini) {
+          if (cfg.keys.groq || cfg.keys.gemini) {
             try {
               const today2 = new Date().toLocaleDateString('de-DE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
               const ctx = results.map((x, i) => `[${i + 1}] ${x.title}\n${String(x.content || '').slice(0, 900)}`).join('\n\n');
-              const g = await geminiGenerate(cfg.keys.gemini, { contents: [{ parts: [{ text:
+              const g = await fastText(
 `Heute ist ${today2}. Beantworte die Frage auf Deutsch ausschließlich anhand der Suchergebnisse unten. Erfinde nichts. Steht die Antwort nicht in den Ergebnissen, sage das ehrlich.
 Format: Zuerst 2 bis 4 kurze Sätze, die man gut vorlesen kann (maximal 80 Wörter, ohne Sonderzeichen, Aufzählungen oder Markdown). Danach eine Leerzeile und optional weitere Details als kurze Zeilen, die mit "- " beginnen.
 
 FRAGE: ${question}
 
 SUCHERGEBNISSE:
-${ctx}` }] }], generationConfig: { temperature: 0.2 } });
-              const gt = ((g.candidates?.[0]?.content?.parts) || []).map(x => x.text || '').join('').trim();
+${ctx}`);
+              const gt = g ? g.text : '';
               if (gt) {
                 const cl = z => z.replace(/\*\*/g, '').replace(/\[\d+(?:,\s*\d+)*\]/g, '').trim();
                 const ix = gt.search(/\n\s*\n/);
                 tsummary = cl(ix > 0 ? gt.slice(0, ix) : gt);
                 tdetails = ix > 0 ? cl(gt.slice(ix)) : '';
-                used = 'Tavily-Websuche + Gemini';
+                used = 'Tavily-Websuche + ' + g.used;
               }
             } catch {}
           }
@@ -700,8 +784,18 @@ FRAGE: ${question}`;
       setState('speaking', 'Antwort …');
       await speakText(say.slice(0, 1200));
     }
-    busy = false; mode = 'idle';
-    if (running) startRec(); else setState('', 'Fertig.');
+    if (!r.error && (r.summary || r.text)) {
+      convo.push({ role: 'user', text: question }, { role: 'jarvis', text: String(r.summary || r.text).slice(0, 600) });
+      while (convo.length > 12) convo.shift();
+    }
+    busy = false;
+    if (running) {
+      // Gesprächsmodus: Rückfragen ohne "Hey Jarvis" möglich
+      mode = 'awaiting';
+      startRec();
+      startAwaitTimer(FOLLOWUP_MS);
+      setState('awaiting', 'Ich höre … du kannst direkt nachfragen.');
+    } else { mode = 'idle'; setState('', 'Fertig.'); }
   }
 
   // ---------- Start / Stop ----------
