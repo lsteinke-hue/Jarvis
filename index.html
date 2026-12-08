@@ -70,7 +70,9 @@
       <input id="k_mistral" type="password" autocomplete="off" placeholder="optional">
       <label for="k_openrouter">OpenRouter API-Key (openrouter.ai/keys)</label>
       <input id="k_openrouter" type="password" autocomplete="off" placeholder="optional">
-      <div class="hint">Normale Fragen beantwortet Jarvis mit der Google-Suche (nur Gemini-Key nötig). Sagst du „Studie“, „Studien“ oder „wissenschaftlich“ in deiner Frage, sucht er stattdessen nur in Studien und gleicht mehrere KIs ab. Dafür sind mindestens zwei Keys nötig.</div>
+      <label for="k_tavily">Tavily API-Key (app.tavily.com) – Websuche für normale Fragen</label>
+      <input id="k_tavily" type="password" autocomplete="off" placeholder="kostenlos, beginnt mit tvly-">
+      <div class="hint">Normale Fragen beantwortet Jarvis über die Websuche von Tavily (und fasst die Treffer mit Gemini zusammen). Ohne Tavily-Key nutzt er die Google-Suche von Gemini. Sagst du „Studie“, „Studien“ oder „wissenschaftlich“ in deiner Frage, sucht er stattdessen nur in Studien und gleicht mehrere KIs ab. Dafür sind mindestens zwei Keys nötig.</div>
       <div class="hint">Mindestens zwei Keys für einen Abgleich. Die Keys bleiben nur in deinem Browser auf diesem Handy.</div>
       <label for="uname">Dein Name</label>
       <input id="uname" type="text" value="Lukas">
@@ -107,6 +109,7 @@
       groq: localStorage.getItem('j_k_groq') || '',
       mistral: localStorage.getItem('j_k_mistral') || '',
       openrouter: localStorage.getItem('j_k_openrouter') || '',
+      tavily: localStorage.getItem('j_k_tavily') || '',
     },
     name: localStorage.getItem('j_name') || 'Lukas',
     voice: localStorage.getItem('j_voice') || '',
@@ -420,7 +423,7 @@
 
   async function runFactcheck(question) {
     if (!STUDY_WORDS.test(question)) return runWebAnswer(question);
-    const active = Object.keys(cfg.keys).filter(k => cfg.keys[k]);
+    const active = Object.keys(cfg.keys).filter(k => k in MODELS && cfg.keys[k]);
     const name = cfg.name;
     const base = { question, name, timestamp: new Date().toISOString() };
     const empty = { confirmed: [], unsure: [], conflicts: [], notFound: [], sources: [], models: [], failed: [] };
@@ -580,9 +583,55 @@ ${JSON.stringify(answers)}`;
     const empty = { confirmed: [], unsure: [], conflicts: [], notFound: [], sources: [], models: [], failed: [] };
     const wxRes = await tryWeather(question, base, empty);
     if (wxRes) return wxRes;
+    // Websuche über Tavily (falls Key vorhanden), Gemini fasst die Treffer zusammen
+    let tavilyErr = '';
+    if (cfg.keys.tavily) {
+      try {
+        const t = await postJson('https://api.tavily.com/search',
+          { Authorization: 'Bearer ' + cfg.keys.tavily },
+          { query: question, search_depth: 'basic', max_results: 5, include_answer: true }, 30000);
+        const results = (t.results || []).slice(0, 5);
+        if (results.length) {
+          const tsources = results.map((x, i) => ({ n: i + 1, title: x.title || x.url, url: x.url, journal: '', year: '' }));
+          let tsummary = '', tdetails = '', used = 'Tavily-Websuche';
+          if (cfg.keys.gemini) {
+            try {
+              const today2 = new Date().toLocaleDateString('de-DE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+              const ctx = results.map((x, i) => `[${i + 1}] ${x.title}\n${String(x.content || '').slice(0, 900)}`).join('\n\n');
+              const g = await geminiGenerate(cfg.keys.gemini, { contents: [{ parts: [{ text:
+`Heute ist ${today2}. Beantworte die Frage auf Deutsch ausschließlich anhand der Suchergebnisse unten. Erfinde nichts. Steht die Antwort nicht in den Ergebnissen, sage das ehrlich.
+Format: Zuerst 2 bis 4 kurze Sätze, die man gut vorlesen kann (maximal 80 Wörter, ohne Sonderzeichen, Aufzählungen oder Markdown). Danach eine Leerzeile und optional weitere Details als kurze Zeilen, die mit "- " beginnen.
+
+FRAGE: ${question}
+
+SUCHERGEBNISSE:
+${ctx}` }] }], generationConfig: { temperature: 0.2 } });
+              const gt = ((g.candidates?.[0]?.content?.parts) || []).map(x => x.text || '').join('').trim();
+              if (gt) {
+                const cl = z => z.replace(/\*\*/g, '').replace(/\[\d+(?:,\s*\d+)*\]/g, '').trim();
+                const ix = gt.search(/\n\s*\n/);
+                tsummary = cl(ix > 0 ? gt.slice(0, ix) : gt);
+                tdetails = ix > 0 ? cl(gt.slice(ix)) : '';
+                used = 'Tavily-Websuche + Gemini';
+              }
+            } catch {}
+          }
+          if (!tsummary) {
+            tsummary = String(t.answer || results[0].content || '').slice(0, 600);
+            tdetails = results.slice(0, 3).map(x => '- ' + (x.title || x.url)).join('\n');
+          }
+          return { ...base, ...empty, speech: `Hey ${cfg.name}, ${tsummary}`, summary: tsummary, details: tdetails, sources: tsources, models: [used] };
+        }
+        tavilyErr = 'keine Treffer';
+      } catch (e) {
+        tavilyErr = /Failed to fetch|NetworkError|Load failed/i.test(e.message)
+          ? 'Tavily lässt sich aus dem Browser nicht erreichen (vermutlich von Tavily blockiert)'
+          : String(e.message).slice(0, 200);
+      }
+    }
     if (!cfg.keys.gemini) {
       $('settings').open = true;
-      return { error: 'Für normale Fragen mit Google-Suche brauche ich den Gemini API-Key (Einstellungen).' };
+      return { error: 'Für normale Fragen brauche ich einen Tavily-Key oder den Gemini API-Key (Einstellungen).' + (tavilyErr ? ' Tavily-Fehler: ' + tavilyErr + '.' : '') };
     }
     const today = new Date().toLocaleDateString('de-DE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     const prompt =
@@ -596,7 +645,7 @@ FRAGE: ${question}`;
         { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 } });
     } catch (e) {
       if (/HTTP 429|Kein Gemini-Modell/.test(e.message)) {
-        throw new Error('Gemini erlaubt mit deinem kostenlosen Key gerade keine Google-Suche (Kontingent erschöpft oder nicht freigegeben). Wetterfragen beantworte ich trotzdem direkt. Details: ' + e.message);
+        throw new Error('Gemini erlaubt mit deinem kostenlosen Key gerade keine Google-Suche (Kontingent erschöpft oder nicht freigegeben).' + (tavilyErr ? ' Tavily-Fehler: ' + tavilyErr + '.' : '') + ' Details: ' + e.message);
       }
       throw e;
     }
