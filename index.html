@@ -22,6 +22,7 @@
   #status { color:var(--muted); font-size:15px; text-align:center; min-height:22px; }
   button { font:inherit; border:0; border-radius:14px; padding:14px 18px; background:var(--accent); color:#04222c; font-weight:600; width:100%; }
   button.secondary { background:var(--card); color:var(--text); }
+  input[type=range] { width:100%; }
   select { width:100%; padding:12px; border-radius:10px; border:1px solid #2a3355; background:#0e1427; color:var(--text); font:inherit; }
   button.small { width:auto; padding:8px 12px; font-size:13px; }
   .card { background:var(--card); border-radius:16px; padding:14px 16px; }
@@ -77,6 +78,10 @@
       <input id="wake" type="text" value="jarvis">
       <label for="voice">Stimme</label>
       <select id="voice"></select>
+      <label for="pitch">Tonhöhe (1 = normal, kleiner = tiefer)</label>
+      <input id="pitch" type="range" min="0.7" max="1.2" step="0.05" value="1">
+      <label for="rate">Tempo (1 = normal)</label>
+      <input id="rate" type="range" min="0.8" max="1.3" step="0.05" value="1">
       <button class="secondary" id="voicetest" style="margin-top:8px">Stimme anhören</button>
       <div class="hint">Welche Stimmen es gibt, hängt von deinem Handy ab. Wähle eine männliche aus der Liste und höre sie an. Fehlen welche, kannst du in den Android-Einstellungen unter „Text-in-Sprache“ weitere deutsche Stimmen installieren.</div>
       <div class="row"><input id="speak" type="checkbox" checked><span>Zusammenfassung vorlesen</span></div>
@@ -105,6 +110,8 @@
     },
     name: localStorage.getItem('j_name') || 'Lukas',
     voice: localStorage.getItem('j_voice') || '',
+    pitch: parseFloat(localStorage.getItem('j_pitch')) || 1,
+    rate: parseFloat(localStorage.getItem('j_rate')) || 1,
     wake: localStorage.getItem('j_wake') || 'jarvis',
     speak: localStorage.getItem('j_speak') !== '0',
     keepawake: localStorage.getItem('j_keepawake') !== '0',
@@ -222,7 +229,7 @@
     const sel = $('voice');
     sel.textContent = '';
     const auto = document.createElement('option');
-    auto.value = ''; auto.textContent = 'Automatisch (männlich bevorzugt)';
+    auto.value = ''; auto.textContent = 'Automatisch (natürlich, männlich bevorzugt)';
     sel.appendChild(auto);
     voices.forEach(v => {
       const o = document.createElement('option');
@@ -233,7 +240,8 @@
   }
   function pickVoice() {
     if (cfg.voice) { const v = voices.find(x => x.name === cfg.voice); if (v) return v; }
-    return voices.find(v => MALE.test(v.name)) || voices.find(v => !FEMALE.test(v.name)) || voices[0] || null;
+    const score = v => (MALE.test(v.name) ? 4 : 0) + (FEMALE.test(v.name) ? -4 : 0) + (v.localService === false ? 2 : 0) + (/network|neural|premium|enhanced|natural/i.test(v.name) ? 1 : 0);
+    return [...voices].sort((a, b) => score(b) - score(a))[0] || null;
   }
   function speakText(text) {
     return new Promise(resolve => {
@@ -242,16 +250,19 @@
       u.lang = 'de-DE';
       const v = pickVoice();
       if (v) { u.voice = v; u.lang = v.lang; }
-      u.pitch = 0.8;          // etwas tiefer, klingt männlicher
-      u.rate = 1;
+      u.pitch = cfg.pitch;
+      u.rate = cfg.rate;
       u.onend = resolve; u.onerror = resolve;
       try { speechSynthesis.cancel(); } catch {}
       speechSynthesis.speak(u);
     });
   }
   if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+  $('pitch').value = cfg.pitch; $('rate').value = cfg.rate;
+  const saveVoiceCfg = () => { cfg.voice = $('voice').value; cfg.pitch = parseFloat($('pitch').value) || 1; cfg.rate = parseFloat($('rate').value) || 1; localStorage.setItem('j_voice', cfg.voice); localStorage.setItem('j_pitch', String(cfg.pitch)); localStorage.setItem('j_rate', String(cfg.rate)); };
+  $('pitch').onchange = saveVoiceCfg; $('rate').onchange = saveVoiceCfg;
   $('voice').onchange = () => { cfg.voice = $('voice').value; localStorage.setItem('j_voice', cfg.voice); };
-  $('voicetest').onclick = () => { cfg.voice = $('voice').value; speakText(`Hallo ${cfg.name}, so klingt meine Stimme.`); };
+  $('voicetest').onclick = () => { saveVoiceCfg(); speakText(`Hallo ${cfg.name}, so klingt meine Stimme.`); };
 
   // ---------- Wake Lock ----------
   let wakeLock = null;
