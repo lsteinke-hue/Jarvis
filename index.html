@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<title>Jarvis</title>
+<style>
+  :root { --bg:#0b1020; --card:#151b30; --text:#e8ecf8; --muted:#8a93b2; --accent:#4cc9f0; --ok:#52e0a0; --warn:#ffb454; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif;
+         min-height:100vh; padding:env(safe-area-inset-top) 16px 40px; display:flex; flex-direction:column; gap:16px; }
+  h1 { font-size:20px; margin:20px 0 0; font-weight:600; }
+  .orb-wrap { display:flex; flex-direction:column; align-items:center; gap:12px; margin:4px 0; }
+  .orb { width:110px; height:110px; border-radius:50%; background:radial-gradient(circle at 30% 30%, #7fdcff, var(--accent) 55%, #1b6f8c);
+         box-shadow:0 0 36px rgba(76,201,240,.35); transition:all .3s; opacity:.35; }
+  .orb.listening { opacity:.8; animation:pulse 2.4s infinite; }
+  .orb.awaiting { opacity:1; background:radial-gradient(circle at 30% 30%, #b6ffd9, var(--ok) 55%, #1d7a55); box-shadow:0 0 56px rgba(82,224,160,.6); animation:pulse 1s infinite; }
+  .orb.thinking { opacity:1; background:radial-gradient(circle at 30% 30%, #ffe0a8, var(--warn) 55%, #a8661a); animation:pulse .7s infinite; }
+  .orb.speaking { opacity:1; animation:pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { transform:scale(1);} 50% { transform:scale(1.08);} }
+  #status { color:var(--muted); font-size:15px; text-align:center; min-height:22px; }
+  button { font:inherit; border:0; border-radius:14px; padding:14px 18px; background:var(--accent); color:#04222c; font-weight:600; width:100%; }
+  button.secondary { background:var(--card); color:var(--text); }
+  button.small { width:auto; padding:8px 12px; font-size:13px; }
+  .card { background:var(--card); border-radius:16px; padding:14px 16px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
+  input[type=text], input[type=url], input[type=password] { width:100%; padding:12px; border-radius:10px; border:1px solid #2a3355; background:#0e1427; color:var(--text); font:inherit; }
+  .row { display:flex; align-items:center; gap:10px; margin-top:12px; }
+  .between { display:flex; justify-content:space-between; align-items:center; }
+  details summary { cursor:pointer; color:var(--muted); }
+  .hint { font-size:12px; color:var(--muted); margin-top:8px; line-height:1.4; }
+  h2 { font-size:15px; margin:0; color:var(--muted); font-weight:600; }
+  #log { display:flex; flex-direction:column; gap:12px; }
+  .res summary { color:var(--text); font-weight:600; list-style:none; }
+  .res summary::-webkit-details-marker { display:none; }
+  .res .time { color:var(--muted); font-size:12px; font-weight:400; display:block; margin-top:2px; }
+  .sum { margin:12px 0; line-height:1.5; font-size:16px; }
+  .sec { margin-top:12px; font-size:14px; }
+  .sec h3 { margin:0 0 6px; font-size:13px; letter-spacing:.3px; }
+  .sec.ok h3 { color:var(--ok); } .sec.warn h3 { color:var(--warn); } .sec.err h3 { color:var(--err); } .sec.mut h3 { color:var(--muted); }
+  .sec ul { margin:0; padding-left:18px; display:flex; flex-direction:column; gap:6px; line-height:1.4; }
+  .ref { color:var(--accent); text-decoration:none; font-size:12px; margin-left:4px; }
+  .src { color:var(--text); text-decoration:none; border-bottom:1px solid #2a3355; }
+  .foot { margin-top:12px; font-size:12px; color:var(--muted); }
+  .error { color:#ffb3b3; background:#3a1818; padding:10px 12px; border-radius:12px; font-size:14px; }
+  .empty { color:var(--muted); text-align:center; font-size:14px; padding:12px; }
+</style>
+</head>
+<body>
+  <h1>🎙️ Jarvis</h1>
+
+  <div class="orb-wrap">
+    <div id="orb" class="orb"></div>
+    <div id="status">Bereit. Tippe auf „Starten“.</div>
+  </div>
+
+  <button id="toggle">Starten</button>
+
+  <div class="card">
+    <details id="settings">
+      <summary>Einstellungen</summary>
+      <label for="k_gemini">Gemini API-Key (aistudio.google.com/apikey)</label>
+      <input id="k_gemini" type="password" autocomplete="off" placeholder="kostenlos">
+      <label for="k_groq">Groq API-Key (console.groq.com/keys)</label>
+      <input id="k_groq" type="password" autocomplete="off" placeholder="kostenlos">
+      <label for="k_mistral">Mistral API-Key (console.mistral.ai)</label>
+      <input id="k_mistral" type="password" autocomplete="off" placeholder="optional">
+      <label for="k_openrouter">OpenRouter API-Key (openrouter.ai/keys)</label>
+      <input id="k_openrouter" type="password" autocomplete="off" placeholder="optional">
+      <div class="hint">Mindestens zwei Keys für einen Abgleich. Die Keys bleiben nur in deinem Browser auf diesem Handy.</div>
+      <label for="uname">Dein Name</label>
+      <input id="uname" type="text" value="Lukas">
+      <label for="wake">Aktivierungswort</label>
+      <input id="wake" type="text" value="jarvis">
+      <div class="row"><input id="speak" type="checkbox" checked><span>Zusammenfassung vorlesen</span></div>
+      <div class="row"><input id="keepawake" type="checkbox" checked><span>Bildschirm an lassen</span></div>
+      <button class="secondary" id="save" style="margin-top:14px">Speichern</button>
+      <button class="secondary" id="test" style="margin-top:8px">Mit Testfrage prüfen</button>
+    </details>
+  </div>
+
+  <div class="between"><h2>Ergebnisse</h2><button class="secondary small" id="clear">Verlauf löschen</button></div>
+  <div id="log"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const orb = $('orb'), statusEl = $('status'), logEl = $('log');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  // ---------- Einstellungen ----------
+  const cfg = {
+    keys: {
+      gemini: localStorage.getItem('j_k_gemini') || '',
+      groq: localStorage.getItem('j_k_groq') || '',
+      mistral: localStorage.getItem('j_k_mistral') || '',
+      openrouter: localStorage.getItem('j_k_openrouter') || '',
+    },
+    name: localStorage.getItem('j_name') || 'Lukas',
+    wake: localStorage.getItem('j_wake') || 'jarvis',
+    speak: localStorage.getItem('j_speak') !== '0',
+    keepawake: localStorage.getItem('j_keepawake') !== '0',
+  };
+  Object.keys(cfg.keys).forEach(k => { $('k_' + k).value = cfg.keys[k]; }); $('uname').value = cfg.name; $('wake').value = cfg.wake;
+  $('speak').checked = cfg.speak; $('keepawake').checked = cfg.keepawake;
+  if (!Object.values(cfg.keys).some(Boolean)) $('settings').open = true;
+
+  $('save').onclick = () => {
+    Object.keys(cfg.keys).forEach(k => { cfg.keys[k] = $('k_' + k).value.trim(); localStorage.setItem('j_k_' + k, cfg.keys[k]); });
+    cfg.name = $('uname').value.trim() || 'Lukas';
+    cfg.wake = ($('wake').value.trim() || 'jarvis').toLowerCase();
+    cfg.speak = $('speak').checked; cfg.keepawake = $('keepawake').checked;
+        localStorage.setItem('j_name', cfg.name); localStorage.setItem('j_wake', cfg.wake);
+    localStorage.setItem('j_speak', cfg.speak ? '1' : '0');
+    localStorage.setItem('j_keepawake', cfg.keepawake ? '1' : '0');
+    setStatus('Gespeichert ✓');
+  };
+  $('test').onclick = () => { $('save').onclick(); ask('Welche Substrate werden in Studien für den Anbau von Austernseitlingen verwendet?'); };
+
+  // ---------- Verlauf (bleibt im Handy gespeichert) ----------
+  let history = [];
+  try { history = JSON.parse(localStorage.getItem('j_history') || '[]'); } catch {}
+  const saveHistory = () => { try { localStorage.setItem('j_history', JSON.stringify(history.slice(0, 50))); } catch {} };
+  $('clear').onclick = () => { if (confirm('Verlauf wirklich löschen?')) { history = []; saveHistory(); render(); } };
+
+  function h(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  function refs(nums, sources) {
+    const frag = document.createDocumentFragment();
+    (nums || []).forEach(n => {
+      const s = (sources || []).find(x => x.n === n);
+      const a = h('a', 'ref', `[${n}]`);
+      if (s) { a.href = s.url; a.target = '_blank'; a.rel = 'noopener'; }
+      frag.appendChild(a);
+    });
+    return frag;
+  }
+  function section(cls, title, items, sources, withModels) {
+    if (!items || !items.length) return null;
+    const s = h('div', 'sec ' + cls); s.appendChild(h('h3', '', title));
+    const ul = h('ul');
+    items.forEach(it => {
+      const li = h('li');
+      if (typeof it === 'string') li.textContent = it;
+      else if (it.thema) li.textContent = `${it.thema}: ${it.details || ''}`;
+      else {
+        li.textContent = it.text;
+        li.appendChild(refs(it.quellen, sources));
+        if (withModels && it.modelle && it.modelle.length) li.appendChild(h('span', 'ref', `(${it.modelle.join(', ')})`));
+      }
+      ul.appendChild(li);
+    });
+    s.appendChild(ul); return s;
+  }
+
+  function render() {
+    logEl.textContent = '';
+    if (!history.length) { logEl.appendChild(h('div', 'empty', 'Noch keine Ergebnisse. Sag „Hey ' + cap(cfg.wake) + '“ und stell eine Frage.')); return; }
+    history.forEach((r, idx) => {
+      const d = h('details', 'card res'); if (idx === 0) d.open = true;
+      const sm = h('summary', '', r.question);
+      sm.appendChild(h('span', 'time', new Date(r.timestamp).toLocaleString('de-DE')));
+      d.appendChild(sm);
+      if (r.error) { d.appendChild(h('div', 'error', r.error)); logEl.appendChild(d); return; }
+      d.appendChild(h('div', 'sum', r.summary || r.text || ''));
+      [
+        section('ok', '✅ VON MEHREREN KIs BESTÄTIGT', r.confirmed, r.sources, true),
+        section('warn', '⚠️ NUR EINE KI / UNSICHER', r.unsure, r.sources, true),
+        section('err', '❗ WIDERSPRÜCHE', r.conflicts, r.sources),
+        section('mut', '❔ NICHT IN DEN STUDIEN GEFUNDEN', r.notFound, r.sources),
+      ].forEach(s => s && d.appendChild(s));
+      if (r.sources && r.sources.length) {
+        const s = h('div', 'sec'); s.appendChild(h('h3', '', '📚 STUDIEN'));
+        const ul = h('ul');
+        r.sources.forEach(x => {
+          const li = h('li'); li.appendChild(h('span', 'ref', `[${x.n}] `));
+          const a = h('a', 'src', `${x.title} (${[x.journal, x.year].filter(Boolean).join(', ')})`);
+          a.href = x.url; a.target = '_blank'; a.rel = 'noopener'; li.appendChild(a); ul.appendChild(li);
+        });
+        s.appendChild(ul); d.appendChild(s);
+      }
+      if (r.models) d.appendChild(h('div', 'foot', `Abgeglichen: ${r.models.join(', ') || '–'}` + (r.failed && r.failed.length ? ` · ausgefallen: ${r.failed.join(', ')}` : '')));
+      logEl.appendChild(d);
+    });
+  }
+
+  // ---------- UI-Helfer ----------
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+  function setState(s, text) { orb.className = 'orb ' + (s || ''); if (text) statusEl.textContent = text; }
+  function setStatus(t) { statusEl.textContent = t; }
+  function beep(freq = 880, dur = 120) {
+    try {
+      const c = new (window.AudioContext || window.webkitAudioContext)();
+      const o = c.createOscillator(), g = c.createGain();
+      o.frequency.value = freq; g.gain.value = 0.08; o.connect(g); g.connect(c.destination);
+      o.start(); setTimeout(() => { o.stop(); c.close(); }, dur);
+    } catch {}
+  }
+
+  // ---------- Wake Lock ----------
+  let wakeLock = null;
+  async function lockScreen() { if (cfg.keepawake && 'wakeLock' in navigator) { try { wakeLock = await navigator.wakeLock.request('screen'); } catch {} } }
+  document.addEventListener('visibilitychange', () => { if (running && document.visibilityState === 'visible') lockScreen(); });
+
+  // ---------- Spracherkennung ----------
+  let rec = null, running = false, mode = 'idle', awaitTimer = null, busy = false;
+  if (!SR) { setStatus('Dieser Browser unterstützt keine Spracherkennung. Nutze Chrome (Android) oder Safari (iOS).'); $('toggle').disabled = true; }
+
+  function startRec() {
+    if (!running || busy) return;
+    rec = new SR();
+    rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 3;
+    rec.onresult = ev => {
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        if (!ev.results[i].isFinal) continue;
+        handleUtterance(ev.results[i][0].transcript.trim(), Array.from(ev.results[i]).map(a => a.transcript));
+      }
+    };
+    rec.onerror = e => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { setStatus('Mikrofon-Zugriff verweigert.'); stop(); }
+    };
+    rec.onend = () => { if (running && !busy) setTimeout(startRec, 250); };
+    try { rec.start(); } catch {}
+    if (mode === 'idle') setState('listening', `Warte auf „Hey ${cap(cfg.wake)}“ …`);
+  }
+
+  function wakeRegex() {
+    const w = cfg.wake.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b(?:hey|hei|hej|hallo|hi|ok|okay)?\\s*${w}\\b[,.!?]?\\s*`, 'i');
+  }
+
+  function handleUtterance(text, alts) {
+    if (!text) return;
+    if (mode === 'awaiting') { clearTimeout(awaitTimer); mode = 'idle'; return ask(text); }
+    const re = wakeRegex();
+    const hit = [text, ...alts].find(t => re.test(t));
+    if (!hit) return;
+    const rest = hit.replace(re, '').trim();
+    beep(988, 110);
+    if (rest.length > 2) return ask(rest);
+    mode = 'awaiting';
+    setState('awaiting', 'Ich höre … stell deine Frage.');
+    awaitTimer = setTimeout(() => { mode = 'idle'; setState('listening', `Warte auf „Hey ${cap(cfg.wake)}“ …`); }, 9000);
+  }
+
+  // ---------- Faktencheck direkt im Browser (ohne n8n) ----------
+  const MODELS = {
+    gemini: 'gemini-2.5-flash',
+    groq: 'llama-3.3-70b-versatile',
+    mistral: 'mistral-small-latest',
+    openrouter: 'meta-llama/llama-3.3-70b-instruct:free',
+  };
+  const MAX_SOURCES = 8;
+
+  async function postJson(url, headers, body, ms = 90000) {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal: ctrl.signal });
+      const raw = await res.text();
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${raw.slice(0, 150)}`);
+      return JSON.parse(raw);
+    } finally { clearTimeout(to); }
+  }
+
+  async function callLLM(p, prompt) {
+    const key = cfg.keys[p];
+    if (p === 'gemini') {
+      const r = await postJson(`https://generativelanguage.googleapis.com/v1beta/models/${MODELS.gemini}:generateContent`,
+        { 'x-goog-api-key': key },
+        { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: 'application/json' } });
+      return (r.candidates?.[0]?.content?.parts || []).map(x => x.text).join('');
+    }
+    const urls = {
+      groq: 'https://api.groq.com/openai/v1/chat/completions',
+      mistral: 'https://api.mistral.ai/v1/chat/completions',
+      openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+    };
+    const payload = { model: MODELS[p], temperature: 0.1, messages: [{ role: 'user', content: prompt }] };
+    if (p !== 'openrouter') payload.response_format = { type: 'json_object' };
+    const r = await postJson(urls[p], { Authorization: `Bearer ${key}` }, payload);
+    return r.choices?.[0]?.message?.content || '';
+  }
+
+  function parseJson(t) {
+    try { return JSON.parse(t); } catch {}
+    const m = String(t).match(/\{[\s\S]*\}/);
+    if (m) { try { return JSON.parse(m[0]); } catch {} }
+    return null;
+  }
+  const strip = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+  async function runFactcheck(question) {
+    const active = Object.keys(cfg.keys).filter(k => cfg.keys[k]);
+    const name = cfg.name;
+    const base = { question, name, timestamp: new Date().toISOString() };
+    const empty = { confirmed: [], unsure: [], conflicts: [], notFound: [], sources: [], models: [], failed: [] };
+    if (!active.length) { $('settings').open = true; return { error: 'Es ist noch kein API-Key eingetragen (Einstellungen).' }; }
+
+    // 1) Suchbegriffe
+    let query = question;
+    try {
+      const j = parseJson(await callLLM(active[0],
+        `Wandle die Frage in eine kurze englische Europe-PMC-Suchanfrage um (3 bis 7 Schlüsselbegriffe, mit AND verbunden, wissenschaftliche Artnamen verwenden). Antworte als JSON: {"query":"..."}\nFrage: ${question}`));
+      if (j && j.query) query = j.query;
+    } catch {}
+
+    // 2) Echte Studien holen
+    let sources = [];
+    try {
+      const qs = new URLSearchParams({ query: `(${query}) AND HAS_ABSTRACT:y`, format: 'json', resultType: 'core', pageSize: String(MAX_SOURCES), sort: 'RELEVANCE' });
+      const res = await fetch('https://www.ebi.ac.uk/europepmc/webservices/rest/search?' + qs);
+      const s = await res.json();
+      sources = (s.resultList?.result || []).map((r, i) => ({
+        n: i + 1, title: strip(r.title), journal: r.journalTitle || '', year: r.pubYear || '',
+        url: r.doi ? `https://doi.org/${r.doi}` : `https://europepmc.org/article/${r.source}/${r.id}`,
+        abstract: strip(r.abstractText).slice(0, 2500),
+      }));
+    } catch {}
+
+    if (!sources.length) {
+      const msg = 'Ich habe keine passenden Studien gefunden, also gebe ich dir lieber keine Vermutung.';
+      return { ...base, query, ...empty, speech: `Hey ${name}, ${msg}`, summary: msg };
+    }
+    const sourceText = sources.map(s => `[${s.n}] ${s.title} (${s.journal}, ${s.year})\n${s.abstract}`).join('\n\n');
+    const pubSources = () => sources.map(({ n, title, url, journal, year }) => ({ n, title, url, journal, year }));
+
+    // 3) Mehrere KIs parallel, nur anhand der Studien
+    const answerPrompt =
+`Du bist ein sorgfältiger Wissenschafts-Assistent. Beantworte die Frage AUSSCHLIESSLICH mit Informationen aus den nummerierten Studien-Abstracts unten. Nutze kein Vorwissen und rate nicht. Übernimm Zahlen, Einheiten, Arten und Substrate exakt wie angegeben. Steht eine gefragte Angabe nicht in den Abstracts, trage sie unter "nicht_gefunden" ein. Jede Aussage nennt die Quellennummern, die sie stützen.
+Antworte als JSON: {"aussagen":[{"text":"...","quellen":[1,3]}],"nicht_gefunden":["..."]}
+
+FRAGE: ${question}
+
+STUDIEN:
+${sourceText}`;
+
+    const settled = await Promise.allSettled(active.map(async p => ({ p, out: parseJson(await callLLM(p, answerPrompt)) })));
+    const answers = [], failed = [];
+    settled.forEach((r, i) => {
+      if (r.status === 'fulfilled' && r.value.out && Array.isArray(r.value.out.aussagen)) answers.push({ modell: r.value.p, ...r.value.out });
+      else failed.push(active[i]);
+    });
+    if (!answers.length) {
+      const msg = 'Keine der KIs hat gerade eine brauchbare Antwort geliefert. Prüfe die API-Keys.';
+      return { ...base, query, ...empty, sources: pubSources(), failed, speech: `Hey ${name}, ${msg}`, summary: msg };
+    }
+
+    // 4) Abgleich
+    const judgePrompt =
+`Du gleichst Antworten mehrerer KI-Modelle auf dieselbe Frage ab. Alle Modelle durften nur die Studien-Abstracts unten nutzen.
+Aufgabe:
+1. Fasse gleichbedeutende Aussagen der Modelle zu je EINER Aussage zusammen und notiere in "modelle", welche Modelle sie genannt haben.
+2. Prüfe jede Aussage selbst gegen die Abstracts. Verwirf Aussagen, die dort nicht stehen oder bei denen Zahlen/Einheiten abweichen.
+3. Wenn Modelle einander bei Zahlen oder Fakten widersprechen, trage das unter "widersprueche" ein.
+4. "kurzfassung": 2 bis 4 kurze, gesprochene deutsche Sätze (maximal 70 Wörter) mit den wichtigsten Fakten. Nutze dafür nur Aussagen, die von mindestens zwei Modellen stammen. Gibt es keine, sage ehrlich, dass sich die Modelle nicht einig waren.
+Antworte als JSON: {"kurzfassung":"...","aussagen":[{"text":"...","quellen":[1],"modelle":["gemini","groq"]}],"widersprueche":[{"thema":"...","details":"..."}],"nicht_gefunden":["..."]}
+
+FRAGE: ${question}
+
+STUDIEN:
+${sourceText}
+
+MODELLANTWORTEN:
+${JSON.stringify(answers)}`;
+
+    let judged = null;
+    for (const p of active) {
+      try { judged = parseJson(await callLLM(p, judgePrompt)); if (judged && judged.aussagen) break; } catch {}
+    }
+    if (!judged) judged = { kurzfassung: 'Der Abgleich ist fehlgeschlagen.', aussagen: [], widersprueche: [], nicht_gefunden: [] };
+
+    const valid = new Set(sources.map(s => s.n));
+    const claims = (judged.aussagen || []).map(a => ({
+      text: String(a.text || ''),
+      quellen: (a.quellen || []).map(Number).filter(n => valid.has(n)),
+      modelle: Array.isArray(a.modelle) ? a.modelle : [],
+    })).filter(a => a.text && a.quellen.length);       // ohne Studienbeleg wird nichts übernommen
+
+    const cited = new Set(claims.flatMap(a => a.quellen));
+    let summary = String(judged.kurzfassung || '').trim() || 'Keine Zusammenfassung verfügbar.';
+    if (answers.length < 2) summary = 'Es hat nur eine KI geantwortet, deshalb ist nichts doppelt bestätigt. ' + summary;
+
+    return {
+      ...base, query,
+      speech: `Hey ${name}, ${summary}`, summary,
+      confirmed: claims.filter(a => a.modelle.length >= 2),
+      unsure: claims.filter(a => a.modelle.length < 2),
+      conflicts: judged.widersprueche || [],
+      notFound: judged.nicht_gefunden || [],
+      sources: pubSources().filter(s => cited.has(s.n)),
+      models: answers.map(a => a.modell), failed,
+    };
+  }
+
+  async function fetchResult(question) {
+    try { return await runFactcheck(question); }
+    catch (e) { return { error: 'Fehler: ' + (e.name === 'AbortError' ? 'Zeitüberschreitung' : e.message) }; }
+  }
+
+  async function ask(question) {
+    busy = true;
+    try { rec && rec.stop(); } catch {}
+    setState('thinking', 'Jarvis sucht Studien und fragt mehrere KIs … (bis zu 1 Minute)');
+    const r = await fetchResult(question);
+    const entry = { question, timestamp: new Date().toISOString(), ...r };
+    history.unshift(entry); saveHistory(); render();
+    const say = r.speech || r.text || '';
+    if (!r.error && say && cfg.speak && 'speechSynthesis' in window) {
+      setState('speaking', 'Antwort …');
+      await new Promise(resolve => {
+        const u = new SpeechSynthesisUtterance(say.slice(0, 1200));
+        u.lang = 'de-DE'; u.onend = resolve; u.onerror = resolve;
+        speechSynthesis.speak(u);
+      });
+    }
+    busy = false; mode = 'idle';
+    if (running) startRec(); else setState('', 'Fertig.');
+  }
+
+  // ---------- Start / Stop ----------
+  async function start() {
+    try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach(t => t.stop()); }
+    catch { setStatus('Mikrofon-Zugriff verweigert.'); return; }
+    running = true; mode = 'idle';
+    $('toggle').textContent = 'Stoppen'; $('toggle').className = 'secondary';
+    lockScreen(); startRec();
+  }
+  function stop() {
+    running = false; mode = 'idle'; busy = false; clearTimeout(awaitTimer);
+    try { rec && rec.stop(); } catch {}
+    try { speechSynthesis.cancel(); } catch {}
+    try { wakeLock && wakeLock.release(); } catch {}
+    $('toggle').textContent = 'Starten'; $('toggle').className = '';
+    setState('', 'Gestoppt.');
+  }
+  $('toggle').onclick = () => running ? stop() : start();
+
+  render();
+})();
+</script>
+</body>
+</html>
