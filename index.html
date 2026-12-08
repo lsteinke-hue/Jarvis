@@ -22,6 +22,7 @@
   #status { color:var(--muted); font-size:15px; text-align:center; min-height:22px; }
   button { font:inherit; border:0; border-radius:14px; padding:14px 18px; background:var(--accent); color:#04222c; font-weight:600; width:100%; }
   button.secondary { background:var(--card); color:var(--text); }
+  select { width:100%; padding:12px; border-radius:10px; border:1px solid #2a3355; background:#0e1427; color:var(--text); font:inherit; }
   button.small { width:auto; padding:8px 12px; font-size:13px; }
   .card { background:var(--card); border-radius:16px; padding:14px 16px; }
   label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
@@ -74,6 +75,10 @@
       <input id="uname" type="text" value="Lukas">
       <label for="wake">Aktivierungswort</label>
       <input id="wake" type="text" value="jarvis">
+      <label for="voice">Stimme</label>
+      <select id="voice"></select>
+      <button class="secondary" id="voicetest" style="margin-top:8px">Stimme anhören</button>
+      <div class="hint">Welche Stimmen es gibt, hängt von deinem Handy ab. Wähle eine männliche aus der Liste und höre sie an. Fehlen welche, kannst du in den Android-Einstellungen unter „Text-in-Sprache“ weitere deutsche Stimmen installieren.</div>
       <div class="row"><input id="speak" type="checkbox" checked><span>Zusammenfassung vorlesen</span></div>
       <div class="row"><input id="keepawake" type="checkbox" checked><span>Bildschirm an lassen</span></div>
       <button class="secondary" id="save" style="margin-top:14px">Speichern</button>
@@ -99,6 +104,7 @@
       openrouter: localStorage.getItem('j_k_openrouter') || '',
     },
     name: localStorage.getItem('j_name') || 'Lukas',
+    voice: localStorage.getItem('j_voice') || '',
     wake: localStorage.getItem('j_wake') || 'jarvis',
     speak: localStorage.getItem('j_speak') !== '0',
     keepawake: localStorage.getItem('j_keepawake') !== '0',
@@ -112,7 +118,8 @@
     cfg.name = $('uname').value.trim() || 'Lukas';
     cfg.wake = ($('wake').value.trim() || 'jarvis').toLowerCase();
     cfg.speak = $('speak').checked; cfg.keepawake = $('keepawake').checked;
-        localStorage.setItem('j_name', cfg.name); localStorage.setItem('j_wake', cfg.wake);
+        cfg.voice = $('voice').value; localStorage.setItem('j_voice', cfg.voice);
+    localStorage.setItem('j_name', cfg.name); localStorage.setItem('j_wake', cfg.wake);
     localStorage.setItem('j_speak', cfg.speak ? '1' : '0');
     localStorage.setItem('j_keepawake', cfg.keepawake ? '1' : '0');
     setStatus('Gespeichert ✓');
@@ -205,6 +212,47 @@
     } catch {}
   }
 
+  // ---------- Stimme (männlich bevorzugt) ----------
+  let voices = [];
+  const FEMALE = /female|weiblich|anna|petra|marlene|vicki|katja|hedda|amala|vicki|seraphina|elke|maria|helena/i;
+  const MALE = /(?<!fe)male|männlich|markus|stefan|hans|conrad|florian|killian|jonas|daniel|martin|thomas|yannick|jörg|klaus|reed|bernd|stefan/i;
+  function loadVoices() {
+    if (!('speechSynthesis' in window)) return;
+    voices = speechSynthesis.getVoices().filter(v => /^de/i.test(v.lang));
+    const sel = $('voice');
+    sel.textContent = '';
+    const auto = document.createElement('option');
+    auto.value = ''; auto.textContent = 'Automatisch (männlich bevorzugt)';
+    sel.appendChild(auto);
+    voices.forEach(v => {
+      const o = document.createElement('option');
+      o.value = v.name; o.textContent = `${v.name} (${v.lang})`;
+      sel.appendChild(o);
+    });
+    sel.value = cfg.voice || '';
+  }
+  function pickVoice() {
+    if (cfg.voice) { const v = voices.find(x => x.name === cfg.voice); if (v) return v; }
+    return voices.find(v => MALE.test(v.name)) || voices.find(v => !FEMALE.test(v.name)) || voices[0] || null;
+  }
+  function speakText(text) {
+    return new Promise(resolve => {
+      if (!('speechSynthesis' in window)) return resolve();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'de-DE';
+      const v = pickVoice();
+      if (v) { u.voice = v; u.lang = v.lang; }
+      u.pitch = 0.8;          // etwas tiefer, klingt männlicher
+      u.rate = 1;
+      u.onend = resolve; u.onerror = resolve;
+      try { speechSynthesis.cancel(); } catch {}
+      speechSynthesis.speak(u);
+    });
+  }
+  if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+  $('voice').onchange = () => { cfg.voice = $('voice').value; localStorage.setItem('j_voice', cfg.voice); };
+  $('voicetest').onclick = () => { cfg.voice = $('voice').value; speakText(`Hallo ${cfg.name}, so klingt meine Stimme.`); };
+
   // ---------- Wake Lock ----------
   let wakeLock = null;
   async function lockScreen() { if (cfg.keepawake && 'wakeLock' in navigator) { try { wakeLock = await navigator.wakeLock.request('screen'); } catch {} } }
@@ -248,7 +296,23 @@
     if (rest.length > 2) return ask(rest);
     mode = 'awaiting';
     setState('awaiting', 'Ich höre … stell deine Frage.');
+    acknowledge();
+  }
+
+  function startAwaitTimer() {
+    clearTimeout(awaitTimer);
     awaitTimer = setTimeout(() => { mode = 'idle'; setState('listening', `Warte auf „Hey ${cap(cfg.wake)}“ …`); }, 9000);
+  }
+
+  async function acknowledge() {
+    if (!cfg.speak || !('speechSynthesis' in window)) { startAwaitTimer(); return; }
+    busy = true;                                   // Mikrofon pausieren, damit Jarvis sich nicht selbst hört
+    try { rec && rec.stop(); } catch {}
+    const phrases = ['Ja?', 'Was gibt\'s?', 'Ja, bitte?', 'Ich höre.'];
+    await speakText(phrases[Math.floor(Math.random() * phrases.length)]);
+    busy = false;
+    if (running) startRec();
+    startAwaitTimer();
   }
 
   // ---------- Faktencheck direkt im Browser (ohne n8n) ----------
@@ -271,11 +335,25 @@
     } finally { clearTimeout(to); }
   }
 
+  // Gemini-Modellnamen ändern sich: der Reihe nach probieren, bis eines antwortet
+  const GEMINI_MODELS = ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash-lite'];
+  async function geminiGenerate(key, body) {
+    let lastErr;
+    for (const m of GEMINI_MODELS) {
+      try {
+        return await postJson(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { 'x-goog-api-key': key }, body);
+      } catch (e) {
+        lastErr = e;
+        if (!/HTTP (404|429|503)/.test(e.message)) throw e;
+      }
+    }
+    throw lastErr;
+  }
+
   async function callLLM(p, prompt) {
     const key = cfg.keys[p];
     if (p === 'gemini') {
-      const r = await postJson(`https://generativelanguage.googleapis.com/v1beta/models/${MODELS.gemini}:generateContent`,
-        { 'x-goog-api-key': key },
+      const r = await geminiGenerate(key,
         { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: 'application/json' } });
       return (r.candidates?.[0]?.content?.parts || []).map(x => x.text).join('');
     }
@@ -418,9 +496,7 @@ ${JSON.stringify(answers)}`;
 Format: Zuerst 2 bis 4 kurze Sätze, die man gut vorlesen kann (maximal 80 Wörter, ohne Sonderzeichen, Aufzählungen oder Markdown). Danach eine Leerzeile und optional weitere Details als kurze Zeilen, die mit "- " beginnen.
 
 FRAGE: ${question}`;
-    const r = await postJson(
-      `https://generativelanguage.googleapis.com/v1beta/models/${MODELS.gemini}:generateContent`,
-      { 'x-goog-api-key': cfg.keys.gemini },
+    const r = await geminiGenerate(cfg.keys.gemini,
       { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 } });
     const cand = r.candidates?.[0];
     const text = (cand?.content?.parts || []).map(x => x.text || '').join('').trim();
@@ -458,11 +534,7 @@ FRAGE: ${question}`;
     const say = r.speech || r.text || '';
     if (!r.error && say && cfg.speak && 'speechSynthesis' in window) {
       setState('speaking', 'Antwort …');
-      await new Promise(resolve => {
-        const u = new SpeechSynthesisUtterance(say.slice(0, 1200));
-        u.lang = 'de-DE'; u.onend = resolve; u.onerror = resolve;
-        speechSynthesis.speak(u);
-      });
+      await speakText(say.slice(0, 1200));
     }
     busy = false; mode = 'idle';
     if (running) startRec(); else setState('', 'Fertig.');
