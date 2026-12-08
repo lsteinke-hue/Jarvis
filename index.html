@@ -282,7 +282,7 @@
   function startRec() {
     if (!running || busy) return;
     rec = new SR();
-    rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 3;
+    rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 5;
     rec.onresult = ev => {
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         if (!ev.results[i].isFinal) continue;
@@ -298,7 +298,10 @@
   }
 
   function wakeRegex() {
-    const w = cfg.wake.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Großzügige Erkennung: Die Spracherkennung schreibt "Jarvis" oft anders (Dscharvis, Charwis, Harvis ...)
+    const w = /^jarvis$/i.test(cfg.wake.trim())
+      ? '(?:j|dsch|tsch|sch|ch|y|g|h)a+r+[vwf]+[iey]+[sz]+'
+      : cfg.wake.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`\\b(?:hey|hei|hej|hallo|hi|ok|okay)?\\s*${w}\\b[,.!?]?\\s*`, 'i');
   }
 
@@ -453,10 +456,19 @@
       }));
     } catch {}
 
-    if (!sources.length) {
-      const msg = 'Ich habe keine passenden Studien gefunden, also gebe ich dir lieber keine Vermutung.';
-      return { ...base, query, ...empty, speech: `Hey ${name}, ${msg}`, summary: msg };
-    }
+    // Keine Studie? Dann ehrlich sagen und stattdessen normal im Web nachschauen.
+    const webFallback = async (why) => {
+      const prefix = why + ' Dafür habe ich im Web Folgendes gefunden, aber das ist nicht durch Studien belegt: ';
+      let w;
+      try { w = await runWebAnswer(question); } catch (e) { w = null; }
+      if (!w || w.error) {
+        const msg = why + ' Auch im Web konnte ich gerade nichts Brauchbares finden.';
+        return { ...base, query, ...empty, speech: `Hey ${name}, ${msg}`, summary: msg };
+      }
+      const hint = why + ' Hier stattdessen, was ich im Web gefunden habe (nicht durch Studien belegt):';
+      return { ...w, query, summary: `${hint} ${w.summary}`, speech: `Hey ${name}, ${prefix}${w.summary}`, studyFallback: true };
+    };
+    if (!sources.length) return webFallback('Ich habe keine passende Studie gefunden.');
     const sourceText = sources.map(s => `[${s.n}] ${s.title} (${s.journal}, ${s.year})\n${s.abstract}`).join('\n\n');
     const pubSources = () => sources.map(({ n, title, url, journal, year }) => ({ n, title, url, journal, year }));
 
@@ -476,10 +488,7 @@ ${sourceText}`;
       if (r.status === 'fulfilled' && r.value.out && Array.isArray(r.value.out.aussagen)) answers.push({ modell: r.value.p, ...r.value.out });
       else failed.push(active[i]);
     });
-    if (!answers.length) {
-      const msg = 'Keine der KIs hat gerade eine brauchbare Antwort geliefert. Prüfe die API-Keys.';
-      return { ...base, query, ...empty, sources: pubSources(), failed, speech: `Hey ${name}, ${msg}`, summary: msg };
-    }
+    if (!answers.length) return webFallback('Die Studien-Auswertung hat gerade nicht geklappt.');
 
     // 4) Abgleich
     const judgePrompt =
@@ -513,6 +522,7 @@ ${JSON.stringify(answers)}`;
     })).filter(a => a.text && a.quellen.length);       // ohne Studienbeleg wird nichts übernommen
 
     const cited = new Set(claims.flatMap(a => a.quellen));
+    if (!claims.length) return webFallback('Die gefundenen Studien beantworten deine Frage nicht direkt.');
     let summary = String(judged.kurzfassung || '').trim() || 'Keine Zusammenfassung verfügbar.';
     if (answers.length < 2) summary = 'Es hat nur eine KI geantwortet, deshalb ist nichts doppelt bestätigt. ' + summary;
 
@@ -695,13 +705,42 @@ FRAGE: ${question}`;
   }
 
   // ---------- Start / Stop ----------
-  async function start() {
+  const GREETINGS = [
+    'Hallo, was kann ich für dich tun?',
+    'Jarvis ist bereit. Was gibt es?',
+    'Ich bin da. Wie kann ich helfen?',
+    'Bereit, wenn du es bist.',
+    'Hallo, ich höre zu.',
+    'Zu Diensten. Was möchtest du wissen?'
+  ];
+  async function start(greet) {
     try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach(t => t.stop()); }
-    catch { setStatus('Mikrofon-Zugriff verweigert.'); return; }
+    catch { setStatus('Mikrofon-Zugriff verweigert.'); return false; }
     running = true; mode = 'idle';
     $('toggle').textContent = 'Stoppen'; $('toggle').className = 'secondary';
-    lockScreen(); startRec();
+    lockScreen();
+    if (greet) {
+      // Nach der Begrüßung direkt auf die Frage warten (ohne "Hey Jarvis")
+      busy = true; setState('speaking', 'Hallo …');
+      await speakText(GREETINGS[Math.floor(Math.random() * GREETINGS.length)]);
+      busy = false; mode = 'awaiting'; startAwaitTimer();
+      setState('awaiting', 'Ich höre … stell deine Frage.');
+    }
+    startRec();
+    return true;
   }
+  // Autostart beim Öffnen der App (z. B. per "Hey Google, öffne Jarvis")
+  let autoDone = false;
+  async function autoStart() {
+    if (autoDone || running) return;
+    autoDone = true;
+    const ok = await start(true);
+    if (!ok) autoDone = false;
+  }
+  // Manche Browser erlauben Sprache/Mikro erst nach der ersten Berührung -> dann beim ersten Tippen starten
+  const firstTap = () => { document.removeEventListener('pointerdown', firstTap); if (!running) autoStart(); };
+  document.addEventListener('pointerdown', firstTap);
+  window.addEventListener('load', () => setTimeout(autoStart, 400));
   function stop() {
     running = false; mode = 'idle'; busy = false; clearTimeout(awaitTimer);
     try { rec && rec.stop(); } catch {}
