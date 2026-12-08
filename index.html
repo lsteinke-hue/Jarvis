@@ -68,6 +68,7 @@
       <input id="k_mistral" type="password" autocomplete="off" placeholder="optional">
       <label for="k_openrouter">OpenRouter API-Key (openrouter.ai/keys)</label>
       <input id="k_openrouter" type="password" autocomplete="off" placeholder="optional">
+      <div class="hint">Normale Fragen beantwortet Jarvis mit der Google-Suche (nur Gemini-Key nötig). Sagst du „Studie“, „Studien“ oder „wissenschaftlich“ in deiner Frage, sucht er stattdessen nur in Studien und gleicht mehrere KIs ab. Dafür sind mindestens zwei Keys nötig.</div>
       <div class="hint">Mindestens zwei Keys für einen Abgleich. Die Keys bleiben nur in deinem Browser auf diesem Handy.</div>
       <label for="uname">Dein Name</label>
       <input id="uname" type="text" value="Lukas">
@@ -168,6 +169,7 @@
       d.appendChild(sm);
       if (r.error) { d.appendChild(h('div', 'error', r.error)); logEl.appendChild(d); return; }
       d.appendChild(h('div', 'sum', r.summary || r.text || ''));
+      if (r.details) { const dd = h('div', 'sec'); dd.style.whiteSpace = 'pre-wrap'; dd.textContent = r.details; d.appendChild(dd); }
       [
         section('ok', '✅ VON MEHREREN KIs BESTÄTIGT', r.confirmed, r.sources, true),
         section('warn', '⚠️ NUR EINE KI / UNSICHER', r.unsure, r.sources, true),
@@ -175,16 +177,17 @@
         section('mut', '❔ NICHT IN DEN STUDIEN GEFUNDEN', r.notFound, r.sources),
       ].forEach(s => s && d.appendChild(s));
       if (r.sources && r.sources.length) {
-        const s = h('div', 'sec'); s.appendChild(h('h3', '', '📚 STUDIEN'));
+        const s = h('div', 'sec'); s.appendChild(h('h3', '', r.mode === 'web' ? '🔎 QUELLEN' : '📚 STUDIEN'));
         const ul = h('ul');
         r.sources.forEach(x => {
           const li = h('li'); li.appendChild(h('span', 'ref', `[${x.n}] `));
-          const a = h('a', 'src', `${x.title} (${[x.journal, x.year].filter(Boolean).join(', ')})`);
+          const meta = [x.journal, x.year].filter(Boolean).join(', ');
+          const a = h('a', 'src', meta ? `${x.title} (${meta})` : x.title);
           a.href = x.url; a.target = '_blank'; a.rel = 'noopener'; li.appendChild(a); ul.appendChild(li);
         });
         s.appendChild(ul); d.appendChild(s);
       }
-      if (r.models) d.appendChild(h('div', 'foot', `Abgeglichen: ${r.models.join(', ') || '–'}` + (r.failed && r.failed.length ? ` · ausgefallen: ${r.failed.join(', ')}` : '')));
+      if (r.models) d.appendChild(h('div', 'foot', (r.mode === 'web' ? `Quelle: ${r.models.join(', ')}` : `Abgeglichen: ${r.models.join(', ') || '–'}`) + (r.failed && r.failed.length ? ` · ausgefallen: ${r.failed.join(', ')}` : '')));
       logEl.appendChild(d);
     });
   }
@@ -295,7 +298,10 @@
   }
   const strip = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
+  const STUDY_WORDS = /\b(studie|studien|studies|study|paper|papers|publikation\w*|pubmed|wissenschaftlich\w*|peer.?review\w*)\b/i;
+
   async function runFactcheck(question) {
+    if (!STUDY_WORDS.test(question)) return runWebAnswer(question);
     const active = Object.keys(cfg.keys).filter(k => cfg.keys[k]);
     const name = cfg.name;
     const base = { question, name, timestamp: new Date().toISOString() };
@@ -398,6 +404,45 @@ ${JSON.stringify(answers)}`;
     };
   }
 
+  // ---------- Normale Fragen: Gemini mit Google-Suche ----------
+  async function runWebAnswer(question) {
+    const base = { question, name: cfg.name, timestamp: new Date().toISOString(), mode: 'web' };
+    const empty = { confirmed: [], unsure: [], conflicts: [], notFound: [], sources: [], models: [], failed: [] };
+    if (!cfg.keys.gemini) {
+      $('settings').open = true;
+      return { error: 'Für normale Fragen mit Google-Suche brauche ich den Gemini API-Key (Einstellungen).' };
+    }
+    const today = new Date().toLocaleDateString('de-DE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+    const prompt =
+`Heute ist ${today}. Beantworte die Frage auf Deutsch, sachlich und aktuell. Nutze die Google-Suche und stütze dich auf gefundene Quellen. Erfinde nichts. Wenn du etwas nicht findest, sage das.
+Format: Zuerst 2 bis 4 kurze Sätze, die man gut vorlesen kann (maximal 80 Wörter, ohne Sonderzeichen, Aufzählungen oder Markdown). Danach eine Leerzeile und optional weitere Details als kurze Zeilen, die mit "- " beginnen.
+
+FRAGE: ${question}`;
+    const r = await postJson(
+      `https://generativelanguage.googleapis.com/v1beta/models/${MODELS.gemini}:generateContent`,
+      { 'x-goog-api-key': cfg.keys.gemini },
+      { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 } });
+    const cand = r.candidates?.[0];
+    const text = (cand?.content?.parts || []).map(x => x.text || '').join('').trim();
+    if (!text) {
+      const msg = 'Ich habe über die Google-Suche gerade keine Antwort bekommen.';
+      return { ...base, ...empty, speech: `Hey ${cfg.name}, ${msg}`, summary: msg };
+    }
+    const clean = t => t.replace(/\*\*/g, '').replace(/\[\d+(?:,\s*\d+)*\]/g, '').trim();
+    const idx = text.search(/\n\s*\n/);
+    const summary = clean(idx > 0 ? text.slice(0, idx) : text);
+    const details = idx > 0 ? clean(text.slice(idx)) : '';
+    const seen = new Set();
+    const sources = [];
+    (cand?.groundingMetadata?.groundingChunks || []).forEach(c => {
+      const u = c.web && c.web.uri;
+      if (!u || seen.has(u)) return;
+      seen.add(u);
+      sources.push({ n: sources.length + 1, title: c.web.title || u, url: u, journal: '', year: '' });
+    });
+    return { ...base, ...empty, speech: `Hey ${cfg.name}, ${summary}`, summary, details, sources, models: ['Gemini mit Google-Suche'] };
+  }
+
   async function fetchResult(question) {
     try { return await runFactcheck(question); }
     catch (e) { return { error: 'Fehler: ' + (e.name === 'AbortError' ? 'Zeitüberschreitung' : e.message) }; }
@@ -406,7 +451,7 @@ ${JSON.stringify(answers)}`;
   async function ask(question) {
     busy = true;
     try { rec && rec.stop(); } catch {}
-    setState('thinking', 'Jarvis sucht Studien und fragt mehrere KIs … (bis zu 1 Minute)');
+    setState('thinking', 'Jarvis recherchiert … (bis zu 1 Minute)');
     const r = await fetchResult(question);
     const entry = { question, timestamp: new Date().toISOString(), ...r };
     history.unshift(entry); saveHistory(); render();
